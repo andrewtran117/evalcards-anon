@@ -1,0 +1,364 @@
+"use client"
+
+import { Suspense, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react"
+import { useRouter, useSearchParams } from "next/navigation"
+import { Search } from "lucide-react"
+
+import { FamilyTable, getFamilyNavId, type FamilySortCol } from "@/components/family-table"
+import { InfiniteScrollSentinel } from "@/components/infinite-scroll"
+import { Navigation } from "@/components/navigation"
+import type { EvalHierarchy, HierarchyFamily } from "@/lib/backend-artifacts"
+import { fetchBenchmarkMetadata, fetchEvalHierarchy, fetchEvalList } from "@/lib/dashboard-data-client"
+import type { BenchmarkEvalListItem } from "@/lib/eval-processing"
+import type { BenchmarkCard } from "@/lib/benchmark-schema"
+import { formatTagLabel } from "@/lib/benchmark-tags"
+
+const PAGE_SIZE = 60
+
+function getFamilyBenchmarkCount(fam: HierarchyFamily): number {
+  return (
+    (fam.standalone_benchmarks?.length ?? 0) +
+    (fam.benchmarks?.length ?? 0) +
+    (fam.composites ?? []).reduce((sum, c) => sum + (c.benchmarks?.length ?? 0), 0)
+  )
+}
+
+function getFamilyEvalsCount(fam: HierarchyFamily): number {
+  if (fam.evals_count != null) return fam.evals_count
+  const all = [
+    ...(fam.standalone_benchmarks ?? []),
+    ...(fam.benchmarks ?? []),
+    ...(fam.composites ?? []).flatMap((c) => c.benchmarks ?? []),
+  ]
+  return all.reduce((sum, b) => sum + (b.metrics?.length ?? 0), 0)
+}
+
+function EvalsPageInner() {
+  const router = useRouter()
+  const searchParams = useSearchParams()
+  const familyParam = searchParams.get("family")
+
+  const [hierarchy, setHierarchy] = useState<EvalHierarchy | null>(null)
+  const [totalModels, setTotalModels] = useState<number>(0)
+  const [evalItems, setEvalItems] = useState<Map<string, BenchmarkEvalListItem>>(new Map())
+  const [benchmarkCards, setBenchmarkCards] = useState<Record<string, BenchmarkCard>>({})
+  const [loading, setLoading] = useState(true)
+  const [searchQuery, setSearchQuery] = useState("")
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([])
+  const [sortCol, setSortCol] = useState<FamilySortCol>("name")
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc")
+  const deferredSearchQuery = useDeferredValue(searchQuery)
+
+  const handleSort = useCallback((col: FamilySortCol) => {
+    if (sortCol === col) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"))
+    } else {
+      setSortCol(col)
+      setSortDir("asc")
+    }
+  }, [sortCol])
+
+  useEffect(() => {
+    Promise.all([fetchEvalHierarchy(), fetchEvalList(), fetchBenchmarkMetadata()])
+      .then(([h, list, metadata]) => {
+        setHierarchy(h)
+        setTotalModels(list.totalModels)
+        const map = new Map<string, BenchmarkEvalListItem>()
+        for (const item of list.evals) map.set(item.evaluation_id, item)
+        setEvalItems(map)
+        setBenchmarkCards(metadata)
+      })
+      .catch(console.error)
+      .finally(() => setLoading(false))
+  }, [])
+
+  // Resolve the `?family=<key>` deep link from the home page family cards.
+  // For families with a clean family-level summary we redirect to the
+  // detail page; for aggregator families (no nav target) we seed the
+  // search box so the listing narrows to that family and the user can
+  // expand it. Runs once per `family` param value, after data loads.
+  useEffect(() => {
+    if (!familyParam || !hierarchy) return
+    const fam = hierarchy.families.find((f) => f.key === familyParam)
+    if (!fam) return
+    const navId = getFamilyNavId(fam, benchmarkCards)
+    if (navId) {
+      router.replace(`/evals/${navId.replace(/%2F/g, "/")}`)
+      return
+    }
+    setSearchQuery(fam.display_name || fam.key)
+  }, [familyParam, hierarchy, benchmarkCards, router])
+
+  const families = hierarchy?.families ?? []
+
+  // Tags per family — union of derivedTags across the family and every
+  // nested benchmark/composite. derivedTags is attached at hydration
+  // time by decorateHierarchyDerivedTags (lib/benchmark-tags.ts) so all
+  // the lookup, inheritance, and fallback logic lives in one place.
+  // Drives both the pill selector below and the filter predicate.
+  const familyTags = useMemo(() => {
+    const out = new Map<string, Set<string>>()
+    for (const fam of families) {
+      const tags = new Set<string>(fam.derivedTags ?? [])
+      for (const b of fam.standalone_benchmarks ?? []) for (const t of b.derivedTags ?? []) tags.add(t)
+      for (const b of fam.benchmarks ?? []) for (const t of b.derivedTags ?? []) tags.add(t)
+      for (const c of fam.composites ?? []) {
+        for (const t of c.derivedTags ?? []) tags.add(t)
+        for (const b of c.benchmarks ?? []) for (const t of b.derivedTags ?? []) tags.add(t)
+      }
+      out.set(fam.key, tags)
+    }
+    return out
+  }, [families])
+
+  // Tag → family-count map, sorted by descending count so the most
+  // common tags surface first in the pill bar.
+  const availableTags = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const tags of familyTags.values()) {
+      for (const tag of tags) counts.set(tag, (counts.get(tag) ?? 0) + 1)
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag]) => tag)
+  }, [familyTags])
+
+  const filteredFamilies = useMemo(() => {
+    const query = deferredSearchQuery.trim().toLowerCase()
+    let list = families
+
+    if (query) {
+      // The query has to also reach nested benchmark keys / display names /
+      // evaluation ids — otherwise typing "mmlu-pro" misses
+      // helm-capabilities/mmlu-pro and friends because they live as leaves
+      // under the MMLU family, whose family-level metadata doesn't contain
+      // the substring. Decoding %2F so percent-encoded ids also match
+      // human-typed slashes.
+      const matchesNestedBenchmark = (fam: HierarchyFamily): boolean => {
+        const benches = [
+          ...(fam.standalone_benchmarks ?? []),
+          ...(fam.benchmarks ?? []),
+          ...(fam.composites ?? []).flatMap((c) => c.benchmarks ?? []),
+        ]
+        for (const b of benches) {
+          if (b.key && b.key.toLowerCase().includes(query)) return true
+          if (b.display_name && b.display_name.toLowerCase().includes(query)) return true
+          for (const id of b.summary_eval_ids ?? []) {
+            const decoded = decodeURIComponent(id).toLowerCase()
+            if (decoded.includes(query) || id.toLowerCase().includes(query)) return true
+          }
+        }
+        return false
+      }
+      list = list.filter((fam) => {
+        if (fam.display_name.toLowerCase().includes(query)) return true
+        if (fam.key.toLowerCase().includes(query)) return true
+        if (fam.category?.toLowerCase().includes(query)) return true
+        // Also match the curated tag set so the search box and the
+        // category pill bar agree on what is filterable. Without this,
+        // typing "finance" returned zero families even though the
+        // Finance pill catches several.
+        const tags = familyTags.get(fam.key)
+        if (tags) {
+          for (const tag of tags) {
+            if (tag.toLowerCase().includes(query)) return true
+            if (formatTagLabel(tag).toLowerCase().includes(query)) return true
+          }
+        }
+        return matchesNestedBenchmark(fam)
+      })
+    }
+
+    if (selectedCategories.length > 0) {
+      const set = new Set(selectedCategories)
+      list = list.filter((fam) => {
+        const tags = familyTags.get(fam.key)
+        if (!tags) return false
+        for (const tag of tags) if (set.has(tag)) return true
+        return false
+      })
+    }
+
+    return list.slice().sort((a, b) => {
+      let cmp = 0
+      switch (sortCol) {
+        case "name":
+          cmp = a.display_name.localeCompare(b.display_name)
+          break
+        case "benchmarks":
+          cmp = getFamilyBenchmarkCount(a) - getFamilyBenchmarkCount(b)
+          break
+        case "results":
+          cmp = getFamilyEvalsCount(a) - getFamilyEvalsCount(b)
+          break
+      }
+      return sortDir === "asc" ? cmp : -cmp
+    })
+  }, [families, deferredSearchQuery, selectedCategories, familyTags, sortCol, sortDir])
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE)
+  }, [deferredSearchQuery, selectedCategories, sortCol, sortDir])
+
+  const visibleFamilies = useMemo(
+    () => filteredFamilies.slice(0, visibleCount),
+    [filteredFamilies, visibleCount],
+  )
+  const hasMore = visibleCount < filteredFamilies.length
+  const handleLoadMore = useCallback(() => {
+    setVisibleCount((current) => Math.min(current + PAGE_SIZE, filteredFamilies.length))
+  }, [filteredFamilies.length])
+
+  const stats = hierarchy?.stats
+
+  return (
+    <div className="min-h-screen bg-background">
+      <Navigation />
+
+      <main className="mx-auto w-full max-w-[96rem] px-4 pt-12 pb-24 sm:px-8">
+        {/* HEADER --------------------------------------------------- */}
+        <div className="kicker">Index</div>
+        <h1 className="ec-page-h1">Evaluations</h1>
+        <p className="ec-page-lede">
+          Evaluations are grouped into <strong>families</strong>. A family holds one or more
+          benchmarks; each benchmark has one or more slices; each slice reports one or more
+          metrics.
+        </p>
+
+        {/* META + SEARCH ROW --------------------------------------- */}
+        <div className="ec-page-meta mb-6 items-center border-b border-[color:var(--border-soft)] pb-5">
+          {stats && (
+            <>
+              <div className="ec-page-meta-item">
+                <span className="ec-page-meta-item-l">Families</span>
+                <span className="ec-page-meta-item-v">
+                  {stats.family_count.toLocaleString()}
+                </span>
+              </div>
+              <div className="ec-page-meta-item">
+                <span className="ec-page-meta-item-l">Composites</span>
+                <span className="ec-page-meta-item-v">
+                  {stats.composite_count.toLocaleString()}
+                </span>
+              </div>
+              <div className="ec-page-meta-item">
+                <span className="ec-page-meta-item-l">Single benchmarks</span>
+                <span className="ec-page-meta-item-v">
+                  {(stats.benchmark_count ?? 0).toLocaleString()}
+                </span>
+              </div>
+              <div className="ec-page-meta-item">
+                <span className="ec-page-meta-item-l">Slices</span>
+                <span className="ec-page-meta-item-v">
+                  {stats.slice_count.toLocaleString()}
+                </span>
+              </div>
+              <div className="ec-page-meta-item">
+                <span className="ec-page-meta-item-l">Metrics</span>
+                <span className="ec-page-meta-item-v">
+                  {stats.metric_count.toLocaleString()}
+                </span>
+              </div>
+            </>
+          )}
+
+          <div className="relative ml-auto min-w-[180px] flex-1 sm:max-w-[360px]">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[color:var(--fg-subtle)]" />
+            <input
+              className="ec-input pl-9"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Search family, category…"
+            />
+          </div>
+        </div>
+
+        {/* CATEGORY PILLS — multi-select filter by curated benchmark
+            tag (data/benchmarks/categories.json), with the legacy
+            inferCategoryFromBenchmark buckets mixed in for benchmarks
+            not present in the curated file. */}
+        {availableTags.length > 0 && (
+          <div className="mb-5 flex flex-wrap items-center gap-2">
+            <span className="kicker mr-2">Category</span>
+            <button
+              type="button"
+              onClick={() => setSelectedCategories([])}
+              className={`ec-pill ${selectedCategories.length === 0 ? "on" : ""}`}
+            >
+              All
+            </button>
+            {availableTags.map((tag) => {
+              const isSelected = selectedCategories.includes(tag)
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() =>
+                    setSelectedCategories((current) =>
+                      current.includes(tag)
+                        ? current.filter((item) => item !== tag)
+                        : [...current, tag],
+                    )
+                  }
+                  className={`ec-pill ${isSelected ? "on" : ""}`}
+                >
+                  {formatTagLabel(tag)}
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {/* TABLE ---------------------------------------------------- */}
+        {loading ? (
+          <div className="py-24 text-center font-mono text-[11px] uppercase tracking-[0.2em] text-[color:var(--fg-subtle)]">
+            Loading…
+          </div>
+        ) : filteredFamilies.length === 0 ? (
+          <div className="py-16 text-center border border-dashed border-[color:var(--border-soft)] bg-[color:var(--bg-warm)]">
+            <p className="mb-4 text-base text-[color:var(--fg-muted)]">
+              No families found matching your filters.
+            </p>
+            <button
+              type="button"
+              className="btn-ec outline"
+              onClick={() => {
+                setSearchQuery("")
+                setSelectedCategories([])
+              }}
+            >
+              Reset filters
+            </button>
+          </div>
+        ) : (
+          <FamilyTable
+            families={visibleFamilies}
+            evalItems={evalItems}
+            benchmarkCards={benchmarkCards}
+            categoryFilter={new Set(selectedCategories)}
+            searchQuery={deferredSearchQuery}
+            sortCol={sortCol}
+            sortDir={sortDir}
+            onSort={handleSort}
+          />
+        )}
+
+        <InfiniteScrollSentinel
+          hasMore={hasMore}
+          onLoadMore={handleLoadMore}
+          loadingLabel="Loading more…"
+          endLabel={`Showing ${Math.min(visibleCount, filteredFamilies.length).toLocaleString()} of ${filteredFamilies.length.toLocaleString()} families`}
+        />
+      </main>
+    </div>
+  )
+}
+
+export default function EvalsPage() {
+  return (
+    <Suspense fallback={null}>
+      <EvalsPageInner />
+    </Suspense>
+  )
+}

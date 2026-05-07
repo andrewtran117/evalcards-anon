@@ -1,0 +1,68 @@
+import type React from "react"
+import type { Metadata } from "next"
+import "./globals.css"
+import { AudienceModeProvider } from "@/components/audience-mode-provider"
+import { BackendRefreshListener } from "@/components/backend-refresh-listener"
+import { ThemeProvider } from "@/components/theme-provider"
+
+const SITE_NAME = "Evaluation Cards"
+const SITE_TITLE = "Evaluation Cards — a reporting layer for AI evaluations"
+const SITE_DESCRIPTION =
+  "A public registry of reported model–benchmark results, organised under a five-level rollout hierarchy and four interpretive signals: reproducibility, completeness, provenance, and comparability."
+
+export const metadata: Metadata = {
+  title: {
+    default: SITE_TITLE,
+    template: "%s · Evaluation Cards",
+  },
+  description: SITE_DESCRIPTION,
+  applicationName: SITE_NAME,
+  keywords: [
+    "AI evaluation",
+    "benchmark",
+    "model card",
+    "reproducibility",
+    "LLM benchmarks",
+    "evaluation cards",
+  ],
+  icons: {
+    icon: "/ec-logo.svg",
+    shortcut: "/ec-logo.svg",
+    apple: "/ec-logo.svg",
+  },
+  openGraph: {
+    type: "website",
+    siteName: SITE_NAME,
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    locale: "en_US",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+  },
+  robots: {
+    index: true,
+    follow: true,
+  },
+}
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode
+}>) {
+  return (
+    <html lang="en" className="antialiased" suppressHydrationWarning>
+      <body className="font-sans">
+        <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+          <AudienceModeProvider>
+            <BackendRefreshListener />
+            {children}
+          </AudienceModeProvider>
+        </ThemeProvider>
+      </body>
+    </html>
+  )
+}
